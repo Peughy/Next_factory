@@ -162,7 +162,9 @@ def _avg_temp() -> float:
 def snapshot() -> dict[str, Any]:
     with _lock:
         data = deepcopy(STATE)
-    data["sensors"]["temperature"]["value"] = _avg_temp()
+    if not ROS_ACTIVE:
+        data["sensors"]["temperature"]["value"] = _avg_temp()
+    data["ros"] = ROS_ACTIVE
     data["kpis"] = {
         "rooms_on": sum(1 for r in data["rooms"] if r["lights"]),
         "rooms_total": len(data["rooms"]),
@@ -404,7 +406,7 @@ def api_badge_toggle(uid: str):
 def api_ack():
     with _lock:
         STATE["sensors"]["smoke"]["alarm"] = False
-        STATE["sensors"]["smoke"]["level"] = 6
+        STATE["sensors"]["smoke"]["level"] = 0 if ROS_ACTIVE else 6
         STATE["sensors"]["smoke"]["status"] = "ok"
         STATE["sensors"]["motion"]["detected"] = False
         STATE["sensors"]["motion"]["status"] = "ok"
@@ -477,8 +479,137 @@ def _maybe_smoke_demo() -> None:
             _push_event(_event("smoke", "Alerte fumée", "Seuil critique dépassé — vérifiez la cuisine", "danger"))
 
 
-threading.Thread(target=_simulate, daemon=True).start()
-threading.Thread(target=_maybe_smoke_demo, daemon=True).start()
+# ---------------------------------------------------------------------------
+# Données réelles venant de ROS 2 (paquet maison_connecte)
+# ---------------------------------------------------------------------------
+
+TEMP_ALERT = 30.0  # même seuil que Capteur_Temperature.py
+STALE_AFTER = 10.0  # secondes sans message -> capteur signalé "warn"
+
+# Badges autorisés dans RFID_node.py
+ROS_BADGES = [
+    {"uid": "123-45-67-89", "name": "Badge 1", "role": "Autorisé", "active": True},
+    {"uid": "234-56-78-90", "name": "Badge 2", "role": "Autorisé", "active": True},
+    {"uid": "51-28-15-45-13", "name": "Badge 3", "role": "Autorisé", "active": True},
+]
+
+_last_seen: dict[str, float] = {}
+
+
+def _on_temperature(value: float) -> None:
+    with _lock:
+        sensor = STATE["sensors"]["temperature"]
+        was_hot = sensor["value"] is not None and sensor["value"] > TEMP_ALERT
+        is_hot = value > TEMP_ALERT
+        sensor.update({"value": round(value, 1), "status": "warn" if is_hot else "ok", "updated": _now()})
+        for room in STATE["rooms"]:
+            room["temperature"] = round(value, 1)
+        if is_hot and not was_hot:
+            _push_event(_event("temp", "Température élevée", f"{value:.1f} °C mesurés (seuil {TEMP_ALERT:.0f} °C)", "warn"))
+        _last_seen["temperature"] = time.time()
+
+
+def _on_smoke(detected: bool) -> None:
+    with _lock:
+        smoke = STATE["sensors"]["smoke"]
+        changed = smoke["alarm"] != detected or "smoke" not in _last_seen
+        smoke.update(
+            {
+                "level": 100 if detected else 0,
+                "alarm": detected,
+                "status": "danger" if detected else "ok",
+                "updated": _now(),
+            }
+        )
+        if changed:
+            if detected:
+                _push_event(_event("smoke", "Alerte fumée", "Le détecteur de fumée signale de la fumée", "danger"))
+            else:
+                _push_event(_event("smoke", "Air sain", "Aucune fumée détectée", "ok"))
+        _last_seen["smoke"] = time.time()
+
+
+def _on_rfid(uid: str, authorized: bool) -> None:
+    with _lock:
+        badge = next((b for b in STATE["badges"] if b["uid"] == uid), None)
+        name = badge["name"] if badge else "Badge inconnu"
+        STATE["sensors"]["rfid"].update(
+            {
+                "last_uid": uid,
+                "last_name": name,
+                "authorized": authorized,
+                "status": "ok" if authorized else "danger",
+                "updated": _now(),
+            }
+        )
+        _push_event(
+            _event(
+                "rfid",
+                f"{name} ({uid})",
+                "Accès autorisé" if authorized else "Accès refusé",
+                "ok" if authorized else "danger",
+            )
+        )
+        _last_seen["rfid"] = time.time()
+
+
+def _ros_monitor() -> None:
+    """Historique des mesures réelles + détection des capteurs muets."""
+    while True:
+        time.sleep(4)
+        now = time.time()
+        with _lock:
+            sensors = STATE["sensors"]
+            for key in ("temperature", "smoke"):
+                last = _last_seen.get(key)
+                if last is None or now - last > STALE_AFTER:
+                    sensors[key]["status"] = "warn"
+            hist = STATE["history"]
+            if sensors["temperature"]["value"] is not None:
+                hist["temperature"].append(sensors["temperature"]["value"])
+            if "smoke" in _last_seen:
+                hist["smoke"].append(sensors["smoke"]["level"])
+            for key in hist:
+                hist[key] = hist[key][-12:]
+
+
+def _init_ros_state() -> None:
+    """Remplace les valeurs de démo par un état 'en attente' des vrais capteurs."""
+    sensors = STATE["sensors"]
+    sensors["temperature"].update({"value": None, "status": "warn", "updated": "en attente"})
+    sensors["smoke"].update({"level": 0, "alarm": False, "status": "warn", "updated": "en attente"})
+    sensors["rfid"].update(
+        {"last_uid": "—", "last_name": "Aucun badge", "authorized": False, "status": "warn", "updated": "en attente"}
+    )
+    STATE["badges"] = deepcopy(ROS_BADGES)
+    STATE["history"] = {"temperature": [], "smoke": [], "motion": [], "power": []}
+    STATE["events"] = [_event("system", "IHM connectée à ROS 2", "Écoute de /temperature, /TopicDetFum, /rfid/result", "ok")]
+
+
+ROS_ACTIVE = False
+_DEMO_STATE = deepcopy(STATE)
+try:
+    import ros_bridge
+
+    if ros_bridge.ROS_AVAILABLE:
+        with _lock:
+            _init_ros_state()
+        ROS_ACTIVE = ros_bridge.start(_on_temperature, _on_smoke, _on_rfid)
+    else:
+        print("[IHM] rclpy introuvable (ROS 2 non sourcé ?) — mode démonstration")
+except Exception as exc:  # ROS présent mais indisponible : on reste en démo
+    print(f"[IHM] ROS 2 indisponible ({exc}) — mode démonstration")
+    with _lock:
+        STATE.clear()
+        STATE.update(deepcopy(_DEMO_STATE))
+
+if ROS_ACTIVE:
+    print("[IHM] Connectée à ROS 2 — affichage des capteurs réels")
+    threading.Thread(target=_ros_monitor, daemon=True).start()
+else:
+    # Pas de ROS 2 (ex. PC Windows) : on garde la simulation de démonstration
+    threading.Thread(target=_simulate, daemon=True).start()
+    threading.Thread(target=_maybe_smoke_demo, daemon=True).start()
 
 
 if __name__ == "__main__":

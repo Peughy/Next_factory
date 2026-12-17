@@ -5,6 +5,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 function frNum(n, digits = 1) {
+  if (n === null || n === undefined) return "—";
   return Number(n).toLocaleString("fr-FR", { maximumFractionDigits: digits, minimumFractionDigits: digits });
 }
 
@@ -49,14 +50,14 @@ function sensorCards(data) {
       key: "temp",
       label: "Température",
       value: `${frNum(s.temperature.value)}°`,
-      detail: `Moyenne maison · ${s.temperature.updated}`,
+      detail: `${data.ros ? "Capteur DHT11" : "Moyenne maison"} · ${s.temperature.updated}`,
       status: s.temperature.status,
     },
     {
       key: "rfid",
       label: "RFID",
       value: s.rfid.last_name,
-      detail: `${s.rfid.last_uid} · ${s.rfid.authorized ? "autorisé" : "refusé"}`,
+      detail: `${s.rfid.last_uid} · ${s.rfid.authorized ? "autorisé" : "refusé"} · ${s.rfid.updated}`,
       status: s.rfid.authorized ? "ok" : "danger",
     },
     {
@@ -69,8 +70,8 @@ function sensorCards(data) {
     {
       key: "smoke",
       label: "Fumée",
-      value: `${s.smoke.level} %`,
-      detail: s.smoke.alarm ? "Alerte incendie" : "Air sain",
+      value: data.ros ? (s.smoke.alarm ? "Fumée !" : "Aucune") : `${s.smoke.level} %`,
+      detail: `${s.smoke.alarm ? "Alerte incendie" : "Air sain"} · ${s.smoke.updated}`,
       status: s.smoke.status,
     },
   ];
@@ -80,6 +81,8 @@ function renderSensors(data) {
   const grid = $("#sensor-grid");
   if (!grid) return;
   grid.innerHTML = sensorCards(data)
+    // En mode ROS 2, seuls les capteurs réellement branchés sont affichés
+    .filter((c) => !(data.ros && c.key === "motion"))
     .map(
       (c) => `<article class="sensor-card">
         <header><span>${c.label}</span><span class="status ${c.status}">${c.status}</span></header>
@@ -96,6 +99,7 @@ function renderPlan(data) {
   const order = ["salon", "cuisine", "bureau", "chambre", "entree", "garage"];
   const map = Object.fromEntries(data.rooms.map((r) => [r.id, r]));
   el.innerHTML = order
+    .filter((id) => map[id])
     .map((id) => {
       const r = map[id];
       return `<div class="cell ${r.lights ? "on" : ""} ${r.occupied ? "busy" : ""}" style="${id === "salon" ? "grid-row:1/3" : ""}">
@@ -270,6 +274,8 @@ function renderPage(data) {
     $("#kpi-power").textContent = `${frNum(data.house.power_kw, 2)} kW`;
     $("#kpi-hum").textContent = `${data.house.humidity} %`;
     $("#kpi-aqi").textContent = data.house.air_quality;
+    const upd = $("#hero-updated");
+    if (upd) upd.textContent = data.ros ? "Capteurs ROS 2 en direct" : "Mode démonstration";
     renderSensors(data);
     renderPlan(data);
     renderTimeline($("#timeline"), data.events, 5);
